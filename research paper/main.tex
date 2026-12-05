@@ -1,0 +1,514 @@
+% =============================================================================
+% AeroTrust -- IEEE journal manuscript (iteration 1 draft, 3 Dec 2026)
+% Class: IEEEtran (journal). Compile: pdflatex -> bibtex -> pdflatex x2
+% All numbers trace to sources/AeroTrust_Project_Report_Brief.md (v2) and the
+% shared-evaluator outputs it cites. See CHANGELOG.md and ITERATION_PLAN.md.
+% =============================================================================
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{stfloats}
+
+\graphicspath{{figures/}}
+\raggedbottom % columns end naturally next to tall floats (avoids underfull \vbox warnings)
+\newcommand{\apf}{AP$_{50}$}
+\newcommand{\ci}[2]{[#1,\,#2]}
+
+\begin{document}
+
+\title{Self-Supervised Vision Transformer Backbones for Small-Object Aircraft Surface-Defect Detection: A Leakage-Controlled, Scale-Stratified Benchmark}
+
+\author{Hozefa~Mustan~Kanchwala, Suchitra~Samuel, Muskan~Khurrana, and~Naveen~Kumar~Gottipalli\\
+{\normalsize University of Wollongong in Dubai, UAE}%
+\thanks{Code: \url{https://github.com/NaveenKumarGottipalli/AeroTrust}.}}
+\date{}
+
+\markboth{DL 901 Deep Learning Project}{Kanchwala \MakeLowercase{\textit{et al.}}: Self-Supervised ViT Backbones for Aircraft Surface-Defect Detection}
+
+\maketitle
+
+\begin{abstract}
+Published detectors for aircraft surface defects report high accuracy, but usually on a single source with an unchecked train/test split. We trained seven detector configurations, from YOLO to Faster R-CNN, for six defect classes on two public datasets (10,509 images). All seven reached only 0.227--0.278 test AP$_{50}$ and lost 35--41\% of their validation score on test. An audit found 795 groups of duplicate images, 77 test images that also appeared in training or validation, and a strong scale shift: boxes smaller than 0.1\% of the image made up 14\% of training but 52\% of test boxes. A logistic regression on 2,678 test objects showed that misses followed a lack of similar-sized training examples rather than object size itself. We rebuilt the split by grouping near-duplicate photographs and stratifying by class and object size, and locked the test set with a checksum. The same Faster R-CNN recipe then scored 0.596 on validation and 0.598 on test. On the locked test set (1,405 images, 3,095 objects), nine detectors were compared with one evaluator and paired bootstrap intervals. A DINOv2 ViT-B/14 backbone with a simple feature pyramid reached 0.648 AP$_{50}$, 0.050 (95\% CI 0.032--0.069) above Faster R-CNN and statistically tied with DINOv3. No model improved on defects below 0.1\% of the image. On Databricks, the verified model is governed in Unity Catalog, reproduces its test score when served, and runs behind a human-review application with an append-only audit trail.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Aircraft inspection, object detection, small objects, data leakage, dataset splitting, vision transformers, DINOv2, evaluation protocol, MLOps, Databricks.
+\end{IEEEkeywords}
+
+% =============================================================================
+\section{Introduction}
+\IEEEPARstart{A}{ircraft} skin, fasteners and joints are still inspected largely by eye. The work is slow, depends on the inspector, and is done under time pressure; a missed crack or rivet is a safety risk, and a false alarm leads to extra inspection and can keep an aircraft on the ground. Object detectors that mark likely defects could help, but only if the accuracy they report holds on images they have not seen.
+
+Recent aircraft-inspection studies report mean average precision at an intersection-over-union (IoU) threshold of 0.5 (mAP$_{50}$) between 0.70 and 0.85 \cite{liao2024lightweight,suvittawat2025survey}. These numbers are hard to compare. The datasets differ, splits are rarely checked for duplicate or near-duplicate images, and confidence intervals (CIs) and results by object size are seldom reported. Public defect datasets are often built from video frames or augmented copies of one photograph. If copies of a photograph land on both sides of a split, the test score is too optimistic; if the test set contains objects of a different size from training, the score is too pessimistic in a way that no change of model will fix.
+
+We met the second problem directly. Seven detector configurations, one-stage and two-stage, scored within 0.051 of each other in class-averaged average precision at IoU~0.5 (\apf{}) on the original test set and all lost a similar share of their validation score. Because the failure was shared across very different models, we examined the data before changing the model again. This paper reports what the audit found, how the split was rebuilt, and what a fair comparison then showed. We address four research questions:
+\begin{itemize}
+\item[RQ1] Why do architecturally different detectors converge to about 0.25 \apf{} on the original test set?
+\item[RQ2] Does a leakage-free split, balanced by class and object size, make validation predict test?
+\item[RQ3] On a fair, locked test set, which detector performs best, and for which object sizes?
+\item[RQ4] How sensitive is the detector to image degradation, and which errors remain?
+\end{itemize}
+
+The contributions are as follows.
+\begin{enumerate}
+\item A quantified audit of a two-source aircraft-defect dataset, and a regression analysis showing that missed detections follow training coverage at a similar scale rather than object size (Section~\ref{sec:methods}-\ref{sec:data}).
+\item A grouped, size-stratified re-split with a checksum-locked test set that makes validation predict test, at no GPU cost (Section~\ref{sec:methods}-\ref{sec:data}\ref{sec:resplit}).
+\item A benchmark of nine detectors on one evaluator with paired bootstrap intervals and results by object size, including, to our knowledge, the first use of DINOv2 and DINOv3 backbones for aircraft surface defects (Sections~\ref{sec:methods}--\ref{sec:results}).
+\item An enterprise machine-learning operations (MLOps) implementation on Databricks (Unity Catalog, Delta Lake, MLflow, Model Serving and Apps) in which a model is served only if it reproduces its reported test score, behind a human-review application with an append-only audit trail (Section~\ref{sec:methods}-\ref{sec:deploy}).
+\end{enumerate}
+
+The work uses public data with box labels. The system is a decision-support tool; it does not determine airworthiness and has no regulatory approval.
+
+\subsection{Background and Related Work}
+\label{sec:related}
+
+\subsubsection{Detectors and Small Objects}
+Faster R-CNN \cite{ren2015faster} proposes candidate regions with a region proposal network (RPN) and classifies and refines them in a second stage. With a ResNet backbone and a feature pyramid network (FPN), it detects objects across scales; Cascade R-CNN adds stages trained at increasing IoU thresholds to tighten boxes. One-stage YOLO detectors trade some accuracy for speed. For small objects, common remedies are higher input resolution, an extra stride-4 output (often called P2), anchors sized to the data, copy-paste augmentation and sliced inference.
+
+\subsubsection{Foundation Backbones for Detection}
+ViTDet \cite{li2022vitdet} showed that a plain vision transformer (ViT) can serve as a detection backbone when a simple feature pyramid is built from its single-scale output. This makes self-supervised backbones usable for detection: DINOv2 \cite{oquab2024dinov2}, trained without labels on 142 million curated images, and its successor DINOv3.
+
+\subsubsection{Aircraft Surface Inspection}
+Table~\ref{tab:prior} lists the closest aircraft-inspection studies. Plastropoulos et al.\ \cite{plastropoulos2024skin} compare five TensorFlow~2 detectors on 1,518 images with 6,816 annotations from a maintenance hangar and estimate defect size; their best model reached a precision of 0.71. Suvittawat et al.\ \cite{suvittawat2025survey} compare YOLOv9 and RT-DETR (mAP$_{50}$ 0.70--0.75) on 983 frames extracted from 13 videos of one Boeing 747 and on a public five-class dataset. Liao et al.\ \cite{liao2024lightweight} reach mAP$_{50}$ 0.853 with YOLOv9c on 1,535 images exported with augmentation as 10,029 samples and then split 70/20/10.
+
+As reported, these studies do not describe checks for duplicate or near-duplicate images across splits, confidence intervals, or results by object size, although two of them build their data from video frames of a single aircraft \cite{suvittawat2025survey} or from augmented exports that are split afterwards \cite{liao2024lightweight}, conditions under which near-copies can fall on both sides of a split. Our headline score is therefore not directly comparable with theirs. The gap we address is not a higher score on one dataset but an evaluation protocol under which validation predicts test, differences between models carry confidence intervals, and accuracy is reported by object size.
+
+\begin{table*}[!t]
+\centering
+\caption{Closest Aircraft-Inspection Studies (As Reported) and This Study}
+\label{tab:prior}
+\footnotesize
+\begin{tabular}{@{}p{3.2cm}p{4.9cm}p{4.2cm}p{4.6cm}@{}}
+\toprule
+Study & Data & Method & Reported result \\
+\midrule
+Plastropoulos et al.\ 2024 \cite{plastropoulos2024skin} & 1,518 images, 6,816 annotations; maintenance hangar & Five TF2 Model Zoo detectors; size estimation & Precision 0.71 (SSD EfficientDet D1) \\
+Suvittawat et al.\ 2025 \cite{suvittawat2025survey} & 983 frames from 13 videos of one B747; public set 9,651/642/429 & YOLOv9, RT-DETR & mAP$_{50}$ 0.70--0.75 \\
+Liao et al.\ 2024 \cite{liao2024lightweight} & 1,535 images; 10,029 exported samples & YOLOv8, YOLOv9 & mAP$_{50}$ 0.853 (YOLOv9c) \\
+\midrule
+\textbf{This study} & 9,350 images, two sources; locked 1,405-image test & 9 detectors incl.\ DINOv2/DINOv3 & \apf{} 0.648; paired 95\% CIs; size bins \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+% =============================================================================
+\section{Methodology}
+\label{sec:methods}
+\subsection{Data and Audit}
+\label{sec:data}
+
+\subsubsection{Sources and Taxonomy}
+We combined two public Roboflow Universe datasets, Yaked (v4) and UTS (v3), mapped to six classes: Crack, Dent, Fastener Damage, Missing rivet, Paint-off and Rupture (Fig.~\ref{fig:examples}). A third source (Zenodo Dataset~C, 856 images) was excluded because its labels could not be verified. Class and source are confounded: Crack, Missing rivet and Paint-off come only from Yaked, Fastener Damage and Rupture only from UTS, and Dent from both. No annotation guideline exists; the two sources label similar fasteners differently, so the boundary between Fastener Damage and Missing rivet is ambiguous. Training objects range from 5,136 (Dent) to 1,097 (Paint-off), which motivates macro-averaged metrics. Labels use the YOLO format (class and normalised centre, width and height).
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{class_examples.png}
+\caption{Example training images per class with ground-truth boxes. The Fastener Damage and Missing rivet examples look alike, which illustrates the labelling ambiguity between the two sources.}
+\label{fig:examples}
+\end{figure}
+
+Object scale is the defining property of the data. For a box $b$ of width $w_b$ and height $h_b$ in an image of size $W\times H$ we use the relative area
+\begin{equation}
+r(b) = \frac{w_b\,h_b}{W\,H},
+\label{eq:relarea}
+\end{equation}
+and report results in four bins: $r<0.1\%$, $0.1$--$0.25\%$, $0.25$--$1\%$ and $r\ge1\%$. In the final dataset, 22.6\% of the 20,471 boxes have $r<0.1\%$, about $30\times30$ pixels at a 1,024-pixel input.
+
+\subsubsection{Audit of the Original Split}
+The original split (8,446/1,335/728 images) was inherited largely from the sources. After the first experiments it was audited. Exact duplicates were found with SHA-256 hashes of the image bytes; near-duplicates with the Roboflow source stem (augmented exports share it) and a 64-bit difference hash (dHash).
+
+The 10,509 records contained only 9,350 distinct images, in 795 duplicate groups. In total, 77 test images (10.6\%) also appeared in training or validation. Removing them changed test \apf{} by only 0.003--0.006, so leakage did not explain the low scores, but it did invalidate the test set as a measure of generalisation. The larger problem was a shift in scale (Fig.~\ref{fig:heat}a). Boxes with $r<0.1\%$ made up 14\% of training, 31\% of validation and 52\% of test boxes. For Fastener Damage the shares were 0\%, 45\% and 77\%, and its median relative area fell from 2.04\% in training to 0.14\% in validation and 0.03\% in test. Most of this shift was inherited from the UTS split, which had 1.5 boxes per image in training and 4.3 in test. Forty boxes extended beyond the image and were clipped, and 30 invalid annotations were removed. After one run trained on no objects because label files were missing from a working copy, every training script asserted the expected 16,035 training objects before starting.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{size_share_heatmap.png}
+\caption{Share of each class's objects with $r<0.1\%$ per split. (a) Original split after removing exact duplicates. (b) Dataset v5.}
+\label{fig:heat}
+\end{figure}
+
+\subsubsection{Is It Size or Coverage?}
+\label{sec:regression}
+A small object may be missed because it is small, or because few training examples of a similar size exist. To separate the two, we fitted logistic regressions on the 2,678 original test objects of the baseline detector (E4), with standard errors clustered by image:
+\begin{equation}
+\operatorname{logit} P(d_i = 1) = \beta_0 + \beta_1 \log_2 r_i + \beta_2 \rho_i + \boldsymbol{\gamma}^{\top}\mathbf{q}_i.
+\label{eq:logit}
+\end{equation}
+An object counts as detected ($d_i=1$) if a same-class prediction overlaps it with IoU $\ge0.5$ at confidence $\ge0.25$. Training coverage $\rho_i$ is the share of same-class training boxes whose area lies within a factor of 1.8 of the object's area, and $\mathbf{q}_i$ are image-quality covariates. The odds ratio (OR) per halving of area is $\exp(-\beta_1)$.
+
+With class held fixed, halving an object's area reduced its odds of detection by about 19\% (OR 0.81, 95\% CI 0.75--0.87). When coverage replaced class, area no longer predicted detection (OR 1.01, 95\% CI 0.92--1.11, $p=0.87$), whereas coverage had a strong effect (coefficient 8.10, 95\% CI 5.85--10.36): ten more percentage points of similar-sized training examples roughly doubled the odds. Within Missing rivet, whose sizes match across splits, area had no effect either (OR 1.10, $p=0.44$). The evidence is observational, and coverage is partly entangled with class and source, but it is consistent with the view that the original test set asked the models to detect objects at sizes they had rarely seen in training.
+
+\subsubsection{Building Dataset v5}
+\label{sec:resplit}
+Algorithm~\ref{alg:resplit} rebuilds the split so that each problem is addressed by construction. Before any model was trained on it, the split had to pass five checks: class meaning, box validity, leakage, object size and split balance. Size was stratified as well as class because a class-balanced split would still have left small Fastener Damage examples only in the test set. The test set is locked by a fingerprint
+\begin{equation}
+F=\operatorname{SHA\text{-}256}\!\left(h_{(1)}\,\Vert\,h_{(2)}\,\Vert\cdots\Vert\,h_{(n)}\right),
+\label{eq:fingerprint}
+\end{equation}
+where $h_{(j)}$ are the per-image SHA-256 hashes in sorted order. Every evaluation recomputes $F$ and stops if it does not match.
+
+\begin{algorithm}[!t]
+\caption{Grouped, Size-Stratified Re-Split (Script D1, CPU)}
+\label{alg:resplit}
+\begin{algorithmic}[1]
+\Require records $\mathcal{R}$ (train $\cup$ val $\cup$ test), split ratios $(0.70, 0.15, 0.15)$
+\State restore all training labels; pool $\mathcal{R}$
+\State remove exact duplicates by SHA-256 $\to$ 9,350 images; clip boxes to the image
+\State form groups $\mathcal{G}$: same Roboflow source stem, or near-identical 64-bit dHash
+\For{each image $x$}
+  \State assign stratum $s(x)$ from 6 classes $\times$ 4 size bins, or background
+\EndFor
+\State split $\mathcal{G}$ 70/15/15 so that every stratum occurs in each split
+\State $F \gets$ SHA-256 of sorted test-image hashes (Eq.~\eqref{eq:fingerprint}); store $F$
+\Ensure train/val/test = 6,515 / 1,430 / 1,405 images; locked $F$
+\end{algorithmic}
+\end{algorithm}
+
+The resulting dataset, v5, contains 20,471 boxes, with 3,095 in the test set . A second audit found no missing or malformed labels, invalid class IDs, zero-area boxes, or exact duplicates within or across splits; 306 cross-split pairs flagged by the perceptual hash remain to be confirmed visually. The training set is about 1,900 images smaller than before, but the removed images were duplicates or leaked copies. The test set almost doubled, which narrows confidence intervals and covers every class at every size. The re-split used no GPU time.
+
+\subsection{Detectors}
+Models were added in response to earlier results (Table~\ref{tab:models}); run identifiers record order, not rank.
+
+\emph{One-stage.} The Phase~1 baseline E4 is YOLO11s at 1,024 pixels with small-object oversampling. E8 is YOLO26s at 1,280 pixels, repeated on v5 as E13 and E19 with seeds 42 and 7. Variants add a P2 head, size-gated sliced inference in which slice detections are kept only for $r<0.1\%$, and a specialist trained on crops around tiny boxes (E12). In all detectors, duplicate boxes are removed by non-maximum suppression (NMS).
+
+\emph{Two-stage.} E15 is Faster R-CNN with an ImageNet-pretrained ResNet-101 FPN backbone. Its anchors span 8--384 pixels instead of the default 32 pixels and above, because the median test Fastener Damage box is about 12 pixels. The RPN keeps 2,000 proposals in training and 1,000 at test, and 512 regions of interest (RoIs) per image train the box head. E21A and E21B use default anchors with ResNet-50 and ResNet-101. E17X is a Cascade R-CNN with stages at IoU 0.5, 0.6 and 0.7, box-coder weights $(10,10,5,5)$, $(20,20,10,10)$ and $(30,30,15,15)$, class-agnostic regression and stage loss weights 1, 0.5 and 0.25; its score is the mean of the three stage soft-max outputs. It was trained for 25 epochs, with a warm restart at $0.1\times$ the base learning rate from epoch 13 and $0.01\times$ from epoch 22. E18 tests stronger augmentation (Section~\ref{sec:methods}-\ref{sec:training}), and an ensemble of E13 and E15 tests whether one-stage and two-stage errors are complementary.
+
+\begin{table}[!t]
+\centering
+\caption{Detectors Compared on Dataset v5}
+\label{tab:models}
+\footnotesize
+\begin{tabular}{@{}p{1.05cm}p{2.9cm}p{2.45cm}c@{}}
+\toprule
+ID & Detector & Backbone (pre-training) & Size \\
+\midrule
+E13/E19 & YOLO26s, seed 42/7 & YOLO26s (COCO) & 1280 \\
+E15 & Faster R-CNN, anchors 8--384 & ResNet-101 FPN (IN) & 1024 \\
+E17X & Cascade R-CNN, 25 ep. & ResNet-101 FPN (IN) & 1024 \\
+E18 & Faster R-CNN + augmentation & ResNet-101 FPN (IN) & 1280 \\
+E20 & Faster R-CNN + simple pyramid & DINOv2 ViT-B/14-reg4 (SSL) & 1280 \\
+E21A/B & Faster R-CNN, default anchors & ResNet-50/101 FPN (IN) & 1024 \\
+E22 & Faster R-CNN + simple pyramid & DINOv3 ViT-B/16 (SSL) & 1280 \\
+\bottomrule
+\multicolumn{4}{@{}p{8.4cm}@{}}{\scriptsize COCO: Common Objects in Context; IN: ImageNet; SSL: self-supervised (LVD-142M for DINOv2, LVD-1689M for DINOv3). Size: test input chosen on validation.}
+\end{tabular}
+\end{table}
+
+\subsection{Foundation-Backbone Detector (E20)}
+E20 keeps the anchors, RPN and box head of E15 and replaces the backbone (Fig.~\ref{fig:arch}). The backbone is DINOv2 ViT-B/14 with four register tokens \cite{oquab2024dinov2}. The input is resized to 1,280 pixels, normalised with ImageNet statistics, padded to a multiple of 32 and interpolated to a multiple of the 14-pixel patch, which yields about $91\times91$ tokens of dimension 768. After 12 transformer blocks the five prefix tokens (class token and four registers) are dropped and the tokens are reshaped into one stride-14 map.
+
+A plain ViT has no feature hierarchy, so a ViTDet-style simple feature pyramid \cite{li2022vitdet} builds strides 4 and 8 with learned $\times4$ and $\times2$ transposed convolutions, strides 16 and 32 by resampling, and stride 64 by max-pooling. Each level passes through a $1\times1$ convolution, layer normalisation, a $3\times3$ convolution and layer normalisation to 256 channels, which is the input the torchvision RPN and RoIAlign expect. Fine-tuning uses layer-wise learning-rate decay (LLRD)
+\begin{equation}
+\eta_l=\eta\,\lambda^{L+1-l},\qquad \lambda=0.75,\ L=12,
+\label{eq:llrd}
+\end{equation}
+where $l=0$ is the patch embedding, $l=1,\dots,12$ are the transformer blocks and $l=13$ is the pyramid and heads. With $\eta=10^{-4}$ the patch embedding is updated at $2.4\times10^{-6}$, so pre-trained features change slowly while the detection layers adapt. An earlier design with a 518-pixel input and a single feature scale was rejected before training, because Phase~1 had shown that small defects need high resolution and fine strides. E22 uses DINOv3 ViT-B/16  with the same pyramid and head. Two further settings differ from E15: transformers are normally fine-tuned with AdamW and layer-wise decay rather than SGD, and each detector's test input size was chosen separately on validation (1,280 pixels for E20, 1,024 for E15). The E20--E15 comparison therefore measures the backbone together with its standard training recipe. The E20--E22 comparison, in which only the backbone changes, is the cleanest single-factor contrast in the study.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{pf_arch.pdf}
+\caption{E20 architecture with tensor shapes for a 1,280-pixel input. The DINOv2 backbone and the simple feature pyramid (blue) replace the ResNet-101 FPN of E15; the region proposal network and RoI head (amber) are unchanged. Squares show the spatial size of each pyramid level (stride s4 to s64).}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Training}
+\label{sec:training}
+The two-stage and transformer detectors were fine-tuned for about 12 epochs from pre-trained weights, minimising the standard torchvision objective
+\begin{equation}
+\mathcal{L}=\mathcal{L}^{\mathrm{RPN}}_{\mathrm{obj}}+\mathcal{L}^{\mathrm{RPN}}_{\mathrm{box}}+\mathcal{L}^{\mathrm{RoI}}_{\mathrm{cls}}+\mathcal{L}^{\mathrm{RoI}}_{\mathrm{box}},
+\label{eq:loss}
+\end{equation}
+with binary cross-entropy for objectness, cross-entropy for classification and smooth-$\ell_1$ box regression. E15 used SGD (momentum 0.9, weight decay $10^{-4}$, learning rate 0.005) with multi-scale training at 896--1,152 pixels, horizontal flips and colour jitter. E18 trained at 1,024--1,408 pixels with copy-paste of small objects  (probability 0.5, up to six objects) and blur, noise, JPEG and down-scaling (probability 0.5). E20 used AdamW (weight decay 0.05), drop-path 0.1, gradient checkpointing and an effective batch of four. YOLO models trained for 40 epochs with AdamW (learning rate 0.001); each detector family uses its usual schedule, so epoch counts are not matched across families. Training on tiles was tested in Phase~1 and abandoned: tile borders truncated 89\% of large boxes, 75\% of tiles were empty, and validation mAP$_{50}$ halved (0.407 to 0.204). The best epoch, test input size, score threshold and merge settings were chosen on validation only, and each model was scored once on the locked test set.
+
+\subsection{Evaluation Protocol}
+All compared test results come from one shared evaluator; evaluators disagreed in Phase~1 (E4 scored 0.2424 with ours and 0.2456 with the Ultralytics evaluator). Detections with $s\ge0.001$, up to 300 per image, are matched greedily to ground truth in descending score order at
+\begin{equation}
+\mathrm{IoU}(b,\hat b)=\frac{|b\cap\hat b|}{|b\cup\hat b|}\ \ge\ 0.5.
+\label{eq:iou}
+\end{equation}
+The primary metric is the macro-average over classes of 101-point interpolated average precision,
+\begin{equation}
+\mathrm{AP}_{50}=\frac{1}{6}\sum_{c=1}^{6}\frac{1}{101}\sum_{t\in\{0,0.01,\dots,1\}}\ \max_{\tilde\rho\ge t} p_c(\tilde\rho),
+\label{eq:ap}
+\end{equation}
+where $p_c(\tilde\rho)$ is the precision of class $c$ at recall $\tilde\rho$. \apf{} matches what an inspector needs (a defect found, named and roughly located) and does not over-penalise tiny boxes: at IoU~0.75, a 3-pixel offset on a 15-pixel rivet is already a miss. We also report COCO mAP$_{75}$, mAP$_{50:95}$, AP$_\text{small}$ and AR$_{100}$ , and \apf{} per size bin, ignoring ground truth and unmatched detections outside the bin.
+
+Differences between models $A$ and $B$ are estimated with a paired image-level bootstrap:
+\begin{equation}
+\Delta^{*}=\mathrm{AP}_{50}^{A}(S^{*})-\mathrm{AP}_{50}^{B}(S^{*}),\quad
+\mathrm{CI}_{95}=\big[\Delta^{*}_{(2.5)},\,\Delta^{*}_{(97.5)}\big],
+\label{eq:bootstrap}
+\end{equation}
+where $S^{*}$ is a resample of the test images with replacement, both models are scored on the same $S^{*}$, and $B=1{,}000$ resamples are drawn. A difference is called significant when its interval excludes zero. The conclusions rest on three contrasts: E20 against E15, E17X and E22. The other pairwise differences are reported descriptively and are not corrected for multiple comparisons. As an end-to-end check, E20 rebuilt from its checkpoint scored 0.6473, against 0.6476 from its saved predictions.
+
+\subsection{Implementation and Reproducibility}
+All v5 experiments ran on Databricks serverless GPU compute with one NVIDIA A10G (22.59~GB), using PyTorch 2.11, CUDA 13 and Ultralytics 8.4.90; Phase~1 also used Tesla T4 GPUs. Detection libraries such as MMDetection and Detectron2 had no builds for this environment, so the Cascade R-CNN and the transformer pyramid were implemented directly in torchvision. Data governance, tracking, registration and serving are described in Section~\ref{sec:methods}-\ref{sec:deploy}. Every image, checkpoint and prediction file is identified by its SHA-256 hash, and the code is available in the project repository.
+
+\subsection{Enterprise MLOps on Databricks}
+\label{sec:deploy}
+A detector is useful to an inspection organisation only if the model in use is the model that was tested, every prediction can be traced, and access is governed. We built the full life cycle on the Databricks Data Intelligence Platform and treated each stage as a quality gate rather than a convenience (Table~\ref{tab:databricks}).
+
+\begin{table*}[!t]
+\centering
+\caption{Databricks Components Used Across the AeroTrust Life Cycle}
+\label{tab:databricks}
+\footnotesize
+\begin{tabular}{@{}L{2.2cm}L{3.0cm}L{6.6cm}L{4.9cm}@{}}
+\toprule
+Stage & Component & Use in AeroTrust & Quality or governance property \\
+\midrule
+Data and artefacts & Unity Catalog volumes & Images, labels, split manifests, checkpoints and prediction files under \texttt{aerotrust.ml\_models.model\_registry}; SHA-256 recorded for every file & One governed source of truth; integrity checked by hash, not by file name \\
+Training & Serverless GPU compute & All v5 runs on one NVIDIA A10G with pinned PyTorch 2.11, CUDA 13 and Ultralytics 8.4.90 & Same hardware and software for every compared model \\
+Tracking & MLflow & Parameters, metrics and artefacts per run; adapters logged as ``models from code'' with pinned dependencies & Every reported number linked to a run and an artefact \\
+Registry & Unity Catalog model registry & Models registered as \texttt{aerotrust.ml\_models.<name>} with alias \texttt{verified} and tags for validation and test \apf{}, input size, threshold, test fingerprint and checkpoint hash & Promotion only after the fidelity gate; lineage carried with the model \\
+Serving & Model Serving (GPU) & E20 on endpoint \texttt{aerotrust-e20} (A10G, small, scale-to-zero) behind one input/output contract & Model runs on GPU, isolated from the application \\
+Application & Databricks Apps & AeroTrust Inspector: upload, quality gate, review, history; service principal with declared resources (\texttt{CAN\_QUERY} on the endpoint) & No credentials in code; least-privilege access \\
+Audit & Delta Lake tables & Append-only tables for inspections, images, model runs, detections, review events and review submissions; UTC timestamps and UUIDs; the app holds \texttt{INSERT} and \texttt{SELECT} only & Every prediction and human decision is traceable and cannot be edited \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsubsection{From Checkpoint to Verified Model}
+A PyTorch state dictionary carries no architecture, pre-processing or post-processing. An MLflow ``models-from-code'' adapter therefore rebuilds each architecture from its weights, inferring the number of anchors per location, the class count, the backbone depth and the patch size. A model is registered with the alias \texttt{verified} only if (i) its weights load with strict key matching, (ii) it reproduces the validation \apf{} stored in its checkpoint within $\pm0.01$, and (iii) the logged MLflow model, reloaded and scored on the locked test set, reproduces its reference test \apf{} within $\pm0.01$ (Table~\ref{tab:adapter}). All five detectors in Table~\ref{tab:adapter} passed; the served E20 scored 0.6478 against a reference of 0.6476. All models share one contract: a base64-encoded image in, and for each detection a class, score, box in original pixels and relative area out.
+
+\begin{table}[!t]
+\centering
+\caption{Fidelity Gate: Reference Versus Served Test \apf{}}
+\label{tab:adapter}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Model & Reference & Served & Val & Status \\
+\midrule
+E20 & 0.6476 & 0.6478 & 0.6392 & verified, endpoint ready \\
+E22 & 0.6433 & 0.6421 & 0.6458 & verified \\
+E17X & 0.6107 & 0.6108 & 0.6086 & verified \\
+E15 & 0.5981 & 0.5984 & 0.5956 & verified \\
+E18 & 0.5862 & 0.5862 & 0.5833 & verified \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Serving and the Inspection Application}
+E20 runs on a GPU Model Serving endpoint because Databricks Apps run on CPU instances, which are too slow for a ViT-B detector at 1,280 pixels. For each upload, the application stores the original image in a volume with its SHA-256, applies a quality gate (resolution, blur measured by the variance of the Laplacian, and exposure, with thresholds set on validation data), calls the endpoint, and shows detections above a threshold chosen on validation. A named reviewer must accept, reject or relabel every box and can draw in missed defects; the submission is accepted only when every box has a decision. Each step is written to the append-only Delta tables together with the model version and checkpoint hash, so any reported finding can be traced to the image, the model and the person who confirmed it. The test set is used in the application only as a regression check that the served copy reproduces its reported score.
+
+% =============================================================================
+\section{Results}
+\label{sec:results}
+The original and v5 test sets differ, so their scores are never compared directly.
+
+\subsection{Phase 1: Original Split (RQ1)}
+The six configurations scored with the shared evaluator spanned only 0.227--0.278 \apf{} (Table~\ref{tab:phase1}, Fig.~\ref{fig:phase1}a); a seventh, YOLO11s with a P2 head, scored 0.269 with the Ultralytics evaluator. Every model lost 35--41\% from validation to test (Fig.~\ref{fig:phase1}b). Faster R-CNN with small anchors improved on E4 by 0.030 \ci{0.009}{0.051} and size-gated slicing improved E8 by 0.015 \ci{0.004}{0.025}, whereas oversampling ($-0.016$) and the crop-trained specialist ($-0.017$) made results worse. A drop of similar size across one-stage and two-stage designs points to a cause they share, which the audit identified.
+
+The smallest objects were the weakest point of every model: below $r=0.1\%$ the best \apf{} was 0.151, against 0.39--0.45 for the largest objects. Raising the input from 640 to 1,024 pixels doubled tiny-object AP (0.053 to 0.109); slicing helped tiny objects but hurt large ones, so only a size-gated merge was kept. Most errors were misses: with E8 and slicing at confidence 0.25, 71\% of test objects were missed and 9\% received the wrong class, chiefly Fastener Damage predicted as Missing rivet.
+
+\begin{table}[!t]
+\centering
+\caption{Phase 1 on the Original Test Set (728 Images, Shared Evaluator)}
+\label{tab:phase1}
+\footnotesize
+\begin{tabular}{@{}p{4.2cm}cc@{}}
+\toprule
+Model & Test \apf{} & Leakage-free \apf{} \\
+\midrule
+E8 YOLO26s + size-gated slices & 0.278 & 0.277 \\
+Faster R-CNN R101, small anchors & 0.273 & 0.271 \\
+E8 YOLO26s & 0.264 & 0.258 \\
+E7-A YOLO11s fine-tune & 0.244 & 0.247 \\
+E4 YOLO11s (baseline) & 0.242 & 0.239 \\
+E7 YOLO11s, oversampled & 0.227 & 0.227 \\
+\bottomrule
+\multicolumn{3}{@{}p{8.2cm}@{}}{\scriptsize Leakage-free: test images whose exact bytes appear in a model's training or validation data removed (651 images; 716 for Faster R-CNN, trained on a leakage-cleaned split).}
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{pf_phase1.pdf}
+\caption{Phase 1 on the original split. (a) Test \apf{} of seven configurations. (b) Validation and test \apf{} of the four models with both.}
+\label{fig:phase1}
+\end{figure*}
+
+\subsection{Phase 2: Same Recipes on v5 (RQ2)}
+Retrained on v5 with no other change, Faster R-CNN scored 0.596 on validation and 0.598 on test (95\% CI 0.571--0.631), and YOLO26s lost 5\% instead of 37\% (Fig.~\ref{fig:resplit}). The largest per-class gains were in the classes most affected by the scale shift: Fastener Damage rose from 0.006 to 0.681 and Rupture from 0.043 to 0.658, whereas Missing rivet (0.202 to 0.344) and Crack (0.503 to 0.516), already present at all sizes in every split, changed least. Part of the increase reflects the fairer test set and better training coverage; the result that holds regardless is that validation now predicts test.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{pf_resplit.pdf}
+\caption{Validation (circles) and test (squares) \apf{} of the same two recipes on the original split and on dataset v5, with the relative change from validation to test. The two test sets differ, so absolute values are not compared across splits.}
+\label{fig:resplit}
+\end{figure}
+
+\subsection{Phase 3: Nine Detectors on the Locked Test Set (RQ3)}
+The nine detectors span 0.411--0.648 \apf{} (Table~\ref{tab:main}), almost five times the Phase~1 range. The two transformer-backbone detectors are best: E20 (DINOv2) scores 0.648 and E22 (DINOv3) 0.643, a difference that is not significant (Table~\ref{tab:paired}). E20 exceeds Faster R-CNN by 0.050 \ci{0.032}{0.069} and Cascade R-CNN by 0.037 \ci{0.018}{0.053}. Its validation \apf{} (0.640) is close to its test score, and it has the highest mAP$_{50:95}$ (0.332) and AP$_\text{small}$ (0.152). Both transformer detectors were tested at 1,280 pixels, above their 896--1,152-pixel training range; the size was chosen on validation. For E22, validation \apf{} rose from 0.639 at 1,024 pixels to 0.646 at 1,280 pixels, and \apf{} below 0.1\% from 0.220 to 0.274, so part of the small-object performance comes from up-scaling at test time.
+
+\begin{table*}[!t]
+\centering
+\caption{All Detectors on the Locked v5 Test Set: \apf{} by Size Bin and COCO Metrics}
+\label{tab:main}
+\footnotesize
+\begin{tabular}{@{}lcccccccccc@{}}
+\toprule
+Model & Test \apf{} & Val \apf{} & $<$0.1\% & 0.1--0.25\% & 0.25--1\% & $\ge$1\% & mAP$_{75}$ & mAP$_{50:95}$ & AP$_\text{small}$ & AR$_{100}$ \\
+\midrule
+E20 DINOv2 + pyramid & \textbf{0.648} & 0.640 & \textbf{0.361} & \textbf{0.583} & 0.706 & \textbf{0.695} & 0.309 & \textbf{0.332} & \textbf{0.152} & 0.506 \\
+E22 DINOv3 + pyramid & 0.643 & 0.646 & 0.349 & 0.539 & \textbf{0.711} & 0.686 & 0.291 & 0.320 & 0.129 & 0.500 \\
+E17X Cascade R-CNN, 25 ep. & 0.611 & 0.609 & 0.339 & 0.442 & 0.684 & 0.648 & \textbf{0.319} & 0.323 & 0.110 & 0.493 \\
+E15 Faster R-CNN R101 & 0.598 & 0.596 & 0.360 & 0.452 & 0.672 & 0.627 & 0.236 & 0.285 & 0.100 & 0.473 \\
+E18 Faster R-CNN + aug. & 0.586 & 0.583 & 0.289 & 0.448 & 0.669 & 0.623 & 0.216 & 0.277 & 0.096 & 0.467 \\
+E19 YOLO26s, NMS 0.5 & 0.556 & 0.558 & 0.313 & 0.438 & 0.603 & 0.594 & 0.244 & 0.276 & 0.098 & 0.454 \\
+E19 YOLO26s + slices & 0.550 & 0.551 & 0.257 & 0.453 & 0.603 & 0.594 & 0.241 & 0.273 & 0.091 & 0.460 \\
+E13 YOLO26s + slices & 0.531 & 0.552 & 0.216 & 0.477 & 0.599 & 0.574 & 0.238 & 0.262 & 0.097 & 0.460 \\
+E19 YOLO26s, full image & 0.509 & 0.516 & 0.282 & 0.386 & 0.556 & 0.547 & 0.260 & 0.271 & 0.097 & \textbf{0.533} \\
+E13 YOLO26s, full image & 0.503 & 0.529 & 0.249 & 0.429 & 0.543 & 0.537 & 0.260 & 0.266 & 0.108 & 0.529 \\
+E21A R50, default anchors & 0.415 & 0.403 & 0.137 & 0.266 & 0.444 & 0.526 & 0.135 & 0.184 & 0.039 & 0.333 \\
+E21B R101, default anchors & 0.411 & 0.412 & 0.116 & 0.286 & 0.472 & 0.495 & 0.162 & 0.194 & 0.053 & 0.328 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table}[!t]
+\centering
+\caption{Paired Comparisons on the v5 Test Set, All Sizes (1,000 Resamples)}
+\label{tab:paired}
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Comparison & $\Delta$\apf{} & 95\% CI & Sig. \\
+\midrule
+E20 $-$ E22 & +0.004 & \ci{$-0.008$}{0.016} & no \\
+E20 $-$ E17X & +0.037 & \ci{0.018}{0.053} & yes \\
+E20 $-$ E15 & +0.050 & \ci{0.032}{0.069} & yes \\
+E20 $-$ E18 & +0.061 & \ci{0.042}{0.080} & yes \\
+E20 $-$ E19 (NMS 0.5) & +0.091 & \ci{0.072}{0.110} & yes \\
+E20 $-$ E13 + slices & +0.116 & \ci{0.096}{0.139} & yes \\
+Ensemble $-$ E15 & +0.003 & \ci{$-0.001$}{0.008} & no \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Where the Gains Come From: Object Scale}
+The gains of the transformer backbones depend on scale (Fig.~\ref{fig:bins}). Relative to E15, E20 gains $+0.131$ \ci{0.062}{0.188} in the 0.1--0.25\% bin, $+0.034$ \ci{0.005}{0.064} in the 0.25--1\% bin and $+0.068$ \ci{0.040}{0.092} above 1\%, but nothing below 0.1\% ($+0.001$, \ci{$-0.061$}{0.081}). Against Cascade R-CNN the pattern is the same: $+0.141$ in the 0.1--0.25\% bin and no significant difference below 0.1\%. All four strongest detectors score 0.34--0.36 on the smallest defects. A plausible explanation is that a defect smaller than about 30 pixels covers one or two 14-pixel patches, so its detail is merged into a single token before the pyramid sees it, and up-sampling cannot restore it. Localisation at strict overlap is also limited: E20 reaches mAP$_{75}$ 0.309, while Cascade R-CNN, designed for tighter boxes, gives the highest mAP$_{75}$ (0.319).
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{pf_scale.pdf}
+\caption{Scale analysis on the v5 test set. (a) \apf{} by relative box area for the four strongest detectors. (b) Paired differences between E20 and E15 and between E20 and E17X by size bin, with 95\% CIs; hollow markers are not significant.}
+\label{fig:bins}
+\end{figure*}
+
+By class, Dent is the easiest for every detector (0.874 for E20) and Missing rivet (0.402) and Crack (0.548) are the hardest. The two-stage detectors with small anchors exceed YOLO26s in every class.
+
+\subsection{Controlled Observations}
+\emph{Anchor size.} With default anchors starting at 32 pixels, Faster R-CNN scored 0.411 (ResNet-101) and 0.415 (ResNet-50), against 0.598 with anchors from 8 pixels. Other settings of E21 may also differ from E15, so we treat this as a strong indication rather than a controlled result.
+
+\emph{Slicing versus duplicate suppression.} On E19, stricter NMS at IoU~0.5 alone gave 0.556, slicing gave 0.550, and neither gave 0.509. The merge step re-applies NMS to the full-image boxes, and that, rather than slicing, explains most of the earlier gain.
+
+\emph{Seed variation.} Two YOLO26s seeds differed by 0.006 (0.503 versus 0.509), small compared with the differences between detector families.
+
+\emph{Methods that did not help.} The E13 + E15 ensemble gained 0.003 over E15 \ci{$-0.001$}{0.008}, which is not significant; horizontal-flip test-time augmentation gained 0.000 \ci{$-0.005$}{0.006}; E18's stronger augmentation scored 0.586, below E15. On validation, every tiling variant of E20 scored far below full-image inference, which scored 0.642 against 0.220--0.455 and was about 8.6 times faster than the full-plus-tiles hybrid. This shows that the tested tiling set-up was inferior, not that tiling cannot work: crop geometry, truncation at tile borders and merging all need study.
+
+\subsection{Robustness and Errors (RQ4)}
+These analyses were run on E15. Errors are dominated by misses: 1,154 objects were missed against 67 wrong-class detections (Fig.~\ref{fig:errors}); Missing rivet was missed 70\% of the time (504 of 717), and the only sizeable confusion was Crack predicted as Rupture (18\% of cracks). Photometric changes cost 2--5\% \apf{}, half resolution 14\%, and Gaussian blur ($\sigma=2$) and noise ($\sigma=20$) about one third; tiny-object \apf{} fell from 0.36 to 0.14 under blur. At a score threshold of 0.70 chosen on validation, per-class F1 ranged from 0.34 (Missing rivet) to 0.80 (Dent), and at one false positive per image the detector found 66\% of all defects and about 86\% of those with $r\ge0.25\%$. The hardest images contain long rows of tiny rivets, dense crack networks annotated as many overlapping boxes, or cluttered interiors; some annotations are coarse or ambiguous, so part of the measured miss rate reflects label granularity.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{pf_robust_errors.pdf}
+\caption{Robustness and errors. (a) Relative change in test \apf{} of E15 under image degradation (seven of nine tested shown). (b) Missed objects versus wrong-class detections in Phase~1 (E8 + slices, original test) and Phase~3 (E15, v5 test).}
+\label{fig:errors}
+\end{figure}
+
+\subsection{Cost}
+Training the v5 detectors took about 35 GPU hours on one A10G; E20 took about 6.8 hours and E22 5.8 hours. The audit and re-split used none. E20 infers in about 138~ms per image at 1,280 pixels on an A10G; this timing comes from the strategy study and was not measured under controlled warm-up and batching.
+
+% =============================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Why the Data, Not the Models}
+Seven configurations landed within 0.051 \apf{} and lost a similar share of their validation score; a model-side cause would affect one-stage and two-stage designs differently. Detection followed the number of similar-sized training examples rather than object size, and the dominant error was a failure to fire rather than a confusion between classes. Balancing the split on object size, grouping near-duplicates and locking the test set fixed this without new images, labels or GPU time. The practical lesson is that when many different models fail in the same way, the data should be examined before the model is changed. Our best \apf{} (0.648) is lower than the 0.70--0.853 reported for single-source datasets \cite{liao2024lightweight,suvittawat2025survey}, but those numbers come from tests without these controls and are not directly comparable.
+
+\subsection{Technical Decisions and Alternatives}
+Table~\ref{tab:decisions} summarises the main design decisions, the alternatives that were considered and the evidence that settled each one.
+
+\begin{table*}[!t]
+\centering
+\caption{Key Technical Decisions, Alternatives Considered and Reasons}
+\label{tab:decisions}
+\footnotesize
+\begin{tabular}{@{}L{3.3cm}L{4.2cm}L{9.3cm}@{}}
+\toprule
+Decision & Alternative considered & Reason \\
+\midrule
+Audit and re-split the data & Further architecture changes and tuning & Seven Phase~1 configurations stayed within 0.051 \apf{} and all lost 35--41\% on test; the audit used no GPU time \\
+Grouped split stratified by class and size & Random or class-only split & A random split lets near-duplicates cross splits; a class-only split would leave small Fastener Damage only in the test set \\
+\apf{} as the primary metric & mAP$_{50:95}$ or AP$_{75}$ as primary & Strict IoU penalises tiny boxes (a 3-pixel offset on a 15-pixel rivet fails at IoU~0.75); stricter metrics are still reported \\
+Anchors from 8 pixels & Default anchors from 32 pixels & 0.598 versus 0.411 \apf{} for Faster R-CNN \\
+DINOv2 backbone with a simple pyramid (E20) & ResNet-101 FPN (E15), Cascade R-CNN (E17X), DINOv3 (E22) & +0.050 over E15 and +0.037 over E17X; tied with DINOv3, deployed because it was verified and served first \\
+1,280-pixel input with five pyramid levels & Original E20 design: 518-pixel input, one feature scale & Rejected before training: Phase~1 showed that small defects need high resolution and fine strides \\
+Full-image inference & Tiled or sliced inference & Every tiling variant scored lower on validation (0.220--0.455 versus 0.642) and was up to 8.6 times slower \\
+Slicing at inference only & Training on image tiles & Tile training halved validation mAP$_{50}$ (0.407 to 0.204) \\
+Two-stage and ViT detectors & DETR family (D-FINE-S) & Stopped after 11 of 25 epochs at 0.363 validation \apf{}; not completed within the compute budget \\
+Box detection & Segmentation & The labels are boxes only; no masks are available \\
+ViT-B backbones & Larger backbones (ViT-L) & Beyond the budget of a single A10G GPU \\
+torchvision implementation & MMDetection, Detectron2 & No builds for PyTorch 2.11 and CUDA 13 \\
+Single detector at test time & Ensemble, flip test-time augmentation, heavier augmentation & No significant gain (+0.003, +0.000, $-0.012$ \apf{}) \\
+Model on a GPU serving endpoint & Inference inside the application & Databricks Apps run on CPU, too slow for a ViT-B detector at 1,280 pixels \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Which Model, and Why}
+Self-supervised transformer features with a multi-scale pyramid and small anchors improved detection above 0.1\% of the image, most of all between 0.1\% and 0.25\%. Below 0.1\%, all strong detectors performed alike, which suggests that the smallest defects need more pixels or more training examples at that scale rather than a different backbone. DINOv2 and DINOv3 performed equally at this data scale. E20 is deployed because it has the highest \apf{} and mAP$_{50:95}$, agreeing validation and test scores, and a verified served copy. On validation alone E22 scored slightly higher (0.646 versus 0.640); since the two are tied, the defensible claim is that foundation-model backbones are best, not that E20 is uniquely best.
+
+\subsection{Practical Challenges}
+The main engineering problems were a working copy with missing label files (one run trained on no objects; every script now checks the expected 16,035 training objects), out-of-memory errors on T4 GPUs at 1,280 pixels (solved with the A10G, gradient accumulation and gradient checkpointing), and the lack of detection libraries for the software stack (solved by implementing the Cascade R-CNN and the ViT pyramid in torchvision).
+
+\subsection{Ethical and Safety Considerations}
+The most serious risk is a missed defect, and the absence of a box must never be read as evidence of an undamaged surface. Reviewers should look mainly for defects the system did not mark, especially rivets and cracks, and photographs should be sharp and at full resolution, which the quality gate checks. At one false alarm per image, the reference detector found about two-thirds of all defects and missed 70\% of Missing rivets, so the system can support but not replace a qualified inspector, who keeps responsibility for every maintenance decision. Reviewers may over-trust boxes on the screen (automation bias); the application therefore requires a decision on every box, lets reviewers add missed defects, shows scores and lists the model's known weaknesses. Every prediction and decision is stored in an append-only audit trail. Before any operational use, acceptance criteria such as a minimum recall per class, a tolerable missed-defect rate and an acceptable review workload must be set by a qualified domain owner. The present operating point would not meet any reasonable stand-alone criterion. Per-class thresholds chosen for recall, rather than the single mean-F1 threshold used here, would be a more suitable starting point. The system has no regulatory approval and is not used to determine airworthiness. The data are public datasets used under their licences, contain no personal information, and training the v5 detectors used about 35 GPU hours.
+
+\subsection{Limitations and Threats to Validity}
+\emph{Statistical.} Each detector was trained once; seed variation was measured only for YOLO26s (0.006). The image-level bootstrap ignores correlation between images from the same near-duplicate group and therefore probably understates uncertainty. The two headline differences (lower bounds 0.032 and 0.018) are well clear of zero, but a group-level bootstrap would be the stricter test. Reporting the best of nine test scores biases the winner upward; E20's validation score (0.640) is close to its test score, and our claim concerns the backbone family rather than E20 alone. The coverage measure in the regression depends on a factor-of-1.8 size window whose sensitivity was not tested, and the analysis is observational.
+
+\emph{Experimental design.} The smallest size bin is dominated by Missing rivet, so scale and class effects partly overlap. The anchor comparison and several Phase~1 comparisons change more than one factor at once. Robustness and error analyses were run on E15, not on E20.
+
+\emph{Data and external validity.} Class and source are confounded, the images carry no aircraft, camera or session identifiers, and the labels have no handbook or inter-annotator agreement. Relative box area is a property of the image, not of the physical defect. There is no data from a maintenance organisation, no field trial and no human baseline. Generalisation to new aircraft, cameras or sites is therefore untested.
+
+% =============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+On a two-source aircraft-defect dataset, seven detector configurations were limited not by their architecture but by the data split: duplicates, leakage and a scale shift between splits. A grouped, size-stratified split with a locked test set made validation predict test (0.596 versus 0.598) at no GPU cost. On that test set, self-supervised transformer backbones performed best (\apf{} 0.648 and 0.643, tied), improving on Faster R-CNN and Cascade R-CNN for defects above 0.1\% of the image but not below it. Detection tolerated lighting changes but lost about a third of its accuracy under blur or noise, and most remaining errors were missed small objects. The verified detector reproduces its test score when served and is used only behind human review.
+
+Future work will repeat the anchor comparison with all other settings fixed, raise the number of pixels per tiny defect, repeat robustness and seed studies on the transformer detectors, repeat the uncertainty analysis with a group-level bootstrap, write a labelling handbook with explicit rules for fastener classes, evaluate the system with inspectors on data from a maintenance organisation, and add calibration, out-of-distribution detection and selective prediction so that uncertain images are referred to an inspector automatically.
+
+% =============================================================================
+\section*{Author Contributions}
+H.~M.~Kanchwala defined the project scope, identified the datasets and filtered the required images, tuned and trained the detectors on Databricks, designed the evaluation protocol, built the AeroTrust Inspector application, deployed the solution and wrote the documentation. S.~Samuel evaluated and tested the models and contributed to the comparative performance analysis. M.~Khurrana analysed and prepared the data, trained models and contributed to the dataset audit and re-split. N.~K.~Gottipalli evaluated models and contributed to the analysis of the results.
+
+\section*{Data and Code Availability}
+Source images: Roboflow Universe projects UTS ``Aircraft Defect Detection'' v3 (University of Technology Sydney, public domain) and Yaked v4. % TODO(authors): add the Yaked URL and licence.
+Code, the v5 split manifest and evaluation scripts: \url{https://github.com/NaveenKumarGottipalli/AeroTrust}.
+
+\section*{Acknowledgment}
+AI tools (Claude, ChatGPT and others) were used only for formatting, grammatical correction and applying technical-writing best practices. All results, the models built and tested, and the reported outcomes are the authors' own work, produced and tested on the project's pipeline.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+% IEEE Access requires a short biography for every author, placed after the references.
+% TODO(author): write the biography (education, current role, research interests) and uncomment.
+% \begin{IEEEbiographynophoto}{Hozefa Mustan Kanchwala}
+% ...
+% \end{IEEEbiographynophoto}
+
+\end{document}
